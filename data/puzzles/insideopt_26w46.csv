@@ -1,0 +1,9 @@
+Project,Capex,Engineer-months,Downtime,Benefit
+A. Filler speed upgrade,1.4,11,2,1.25
+B. Vision inspection (fewer rejects),0.6,7,1,0.50
+C. Heat recovery (lower energy bill),1.0,4,0,0.25
+D. Quick changeover (SMED),0.2,17,1,0.55
+E. New can size (needs A),1.0,19,2,1.15
+F. Predictive maintenance sensors,0.4,10,0,0.45
+G. Automated palletizer,0.8,5,1,0.40
+H. Solar roof,1.4,2,0,0.25
