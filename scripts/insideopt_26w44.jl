@@ -179,30 +179,36 @@ Scenarios(house_specs; kwargs...) = Scenarios(Random.default_rng(), house_specs;
 
 Base.length(sc::Scenarios) = size(sc.travel, 3)
 
-function evaluate(nodes::AbstractVector{Int}, sc::Scenarios; start::Int = 0, reward::Int = 0, t::Float64 = 0.0)
-    total = 0
-    @inbounds for s in 1:length(sc)
-        ts = t
-        rs = reward
-        cur = start
-        for n in nodes
-            if n == 0
-                break  # going home
-            end
-            if ts + sc.expected_home[cur + 1] > 90.0
-                break
-            end
-            ts += sc.travel[n + 1, cur + 1, s]
-            cur = n
-            if ts > sc.lights_out[n, s]
-                continue
-            end
-            ts += sc.door_time[n, s]
-            rs += sc.candy[n]
+# Reward of following `nodes` in scenario `s`; same logic as `rollout`
+function evaluate_scenario(
+    nodes::AbstractVector{Int}, sc::Scenarios, s::Int; start::Int = 0, reward::Int = 0, t::Float64 = 0.0
+)
+    cur = start
+    @inbounds for n in nodes
+        if n == 0
+            break  # going home
         end
-        ts += sc.travel[1, cur + 1, s]
-        rs -= 5 * floor(Int, max(ts - 90.0, 0.0))
-        total += max(rs, 0)
+        if t + sc.expected_home[cur + 1] > 90.0
+            break
+        end
+        t += sc.travel[n + 1, cur + 1, s]
+        cur = n
+        if t > sc.lights_out[n, s]
+            continue
+        end
+        t += sc.door_time[n, s]
+        reward += sc.candy[n]
+    end
+    t += @inbounds sc.travel[1, cur + 1, s]
+    reward -= 5 * floor(Int, max(t - 90.0, 0.0))
+    return max(reward, 0)
+end
+
+# Average reward over all scenarios
+function evaluate(nodes::AbstractVector{Int}, sc::Scenarios; kwargs...)
+    total = 0
+    for s in 1:length(sc)
+        total += evaluate_scenario(nodes, sc, s; kwargs...)
     end
     return total / length(sc)
 end
@@ -227,6 +233,102 @@ offline_result = optimize(objective, search_space, algorithm)
 offline_perm = collect(Iterators.takewhile(!=(0), minimizer(offline_result)))
 offline_reward = -minimum(offline_result)  # in-sample, biased upwards
 simulated_offline_reward = simulate(offline_perm, HOUSE_SPECS; N = 10_000)  # out-of-sample
+
+#=================================================================================#
+# Upper bound: perfect foresight
+#=================================================================================#
+#=
+A clairvoyant kid knows every travel, lights-out and door time in advance and picks the
+best route for that scenario. No real policy can beat this, so the average over scenarios
+is an upper bound on the value of ANY policy (fixed route, MPC, optimal MDP policy).
+
+Per scenario this is a deterministic orienteering problem with deadlines. To keep it
+small, it is relaxed slightly: the kid may walk *through* other houses without visiting
+them, so travel times are shortest paths over the scenario's travel matrix (Floyd-Warshall),
+and only lit visits are modelled. Every real route (including ones that pass dark porches)
+maps to a relaxed route with the same candy and no later arrivals, so this is still a valid
+upper bound. Candy is then a function of the visited set, and the DP only needs the
+earliest finishing time per (visited set, current house).
+
+Compared with the exact version (dark visits as moves, Pareto labels over (time, candy)),
+the relaxation was 0.24 candy looser on average and ~80x faster.
+
+Pruning: candy totals 47, so arriving home at t ≥ 100 (penalty ≥ 50) always scores 0.
+=#
+
+# Work buffers: f is (15, 2^15 - 1) earliest time per [house, visited mask]; D is (16, 16)
+function perfect_foresight_value!(
+    f::Matrix{Float64}, D::Matrix{Float64}, mask_candy::Vector{Int}, sc::Scenarios, s::Int;
+    t_cut = 100.0,
+)
+    n = size(sc.lights_out, 1)
+    @inbounds begin
+        # Shortest travel times, D[to + 1, from + 1]
+        for from in 1:n + 1, to in 1:n + 1
+            D[to, from] = sc.travel[to, from, s]
+        end
+        for k in 1:n + 1, from in 1:n + 1, to in 1:n + 1
+            D[to, from] = min(D[to, from], D[k, from] + D[to, k])
+        end
+
+        fill!(f, Inf)
+        for j in 1:n
+            t_arrive = D[j + 1, 1]
+            if t_arrive <= sc.lights_out[j, s]
+                f[j, 1 << (j - 1)] = t_arrive + sc.door_time[j, s]
+            end
+        end
+
+        best = 0  # never leaving home
+        # Successors always have a larger mask, so increasing mask order is a topological order
+        for mask in 1:(1 << n) - 1, i in 1:n
+            t = f[i, mask]
+            isfinite(t) || continue
+            t_home = t + D[1, i + 1]
+            best = max(best, mask_candy[mask] - 5 * floor(Int, max(t_home - 90.0, 0.0)))
+            for j in 1:n
+                mask & (1 << (j - 1)) == 0 || continue
+                t_arrive = t + D[j + 1, i + 1]
+                t_arrive <= sc.lights_out[j, s] || continue
+                t_next = t_arrive + sc.door_time[j, s]
+                t_next < t_cut || continue
+                next_mask = mask | (1 << (j - 1))
+                f[j, next_mask] = min(f[j, next_mask], t_next)
+            end
+        end
+        return best
+    end
+end
+
+# Perfect-foresight value of every scenario (multithreaded over scenarios)
+function perfect_foresight_values(sc::Scenarios)
+    S = length(sc)
+    n = size(sc.lights_out, 1)
+    mask_candy = [sum(sc.candy[j] for j in 1:n if mask & (1 << (j - 1)) != 0) for mask in 1:(1 << n) - 1]
+    values = zeros(Int, S)
+    chunks = Iterators.partition(1:S, cld(S, Threads.nthreads()))
+    tasks = map(chunks) do range
+        Threads.@spawn begin
+            f = fill(Inf, n, (1 << n) - 1)
+            D = zeros(n + 1, n + 1)
+            for s in range
+                values[s] = perfect_foresight_value!(f, D, mask_candy, sc, s)
+            end
+        end
+    end
+    foreach(wait, tasks)
+    return values
+end
+
+# Fresh scenarios (independent of SCENARIOS, which the GA was tuned on). Takes ~4 s with
+# `julia -t auto`, single-threaded ~1.5 min.
+bound_scenarios = Scenarios(Xoshiro(2026), HOUSE_SPECS; S = 10_000)
+pf_values = perfect_foresight_values(bound_scenarios)
+# Baseline: best known fixed route (the GA is unseeded and doesn't always find it)
+static_values = [evaluate_scenario(static_sol, bound_scenarios, s) for s in 1:length(bound_scenarios)]
+@assert all(pf_values .>= static_values)
+pf_bound = mean(pf_values)
+pf_gap = mean(pf_values .- static_values)  # paired: same scenarios for both
 
 #=================================================================================#
 # Online solution: MDP
@@ -300,6 +402,9 @@ mdp = QuickPOMDP(;
 
 #=================================================================================#
 # Online solution: MPC
+# On the one hand, we have a perfect world model, so that is where MPC can shine.
+# On the other hand, MPC has challenges taking future option value into account,
+# since it always optimizes a deterministic scenario.
 #=================================================================================#
 function update_current_sol!(rng::AbstractRNG, sol::Vector{Int}, not_visited)
     circshift!(sol, -1)
